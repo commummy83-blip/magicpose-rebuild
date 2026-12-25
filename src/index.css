@@ -1,0 +1,7 @@
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body { background: #17191e; color: #f0f1f4; }
+canvas#canvas { position: fixed; z-index: 0; inset: 0; display: block; width: 100vw; height: 100vh; outline: none; touch-action: none; }
+#root { position: fixed; z-index: 2; inset: 0; pointer-events: none; }
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #e7ab78; outline-offset: 2px; }
+::selection { background: rgba(226,156,100,.35); }
