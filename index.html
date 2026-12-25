@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#17191e" />
+    <title>Magic Poser Web</title>
+    <link rel="icon" href="/mpicon.ico" />
+  </head>
+  <body>
+    <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()" onclick="window.poserCanvasOnClick?.()"></canvas>
+    <div id="root"></div>
+    <div class="emscripten" id="status">Downloading renderer…</div>
+    <progress id="progress" value="0" max="100" hidden></progress>
+    <div id="spinner" aria-hidden="true"></div>
+    <script>
+      var statusElement = document.getElementById('status')
+      var progressElement = document.getElementById('progress')
+      var spinnerElement = document.getElementById('spinner')
+      var canvasElement = document.getElementById('canvas')
+      canvasElement.width = window.innerWidth
+      canvasElement.height = window.innerHeight
+
+      var Module = {
+        preRun: [],
+        postRun: [],
+        locateFile: function (path) { return '/renderer/' + path.split('/').pop() },
+        print: function () {},
+        printErr: function (message) { console.error(message) },
+        canvas: (function () {
+          canvasElement.addEventListener('webglcontextlost', function (event) {
+            alert('WebGL context lost. Reload the page to continue.')
+            event.preventDefault()
+          }, false)
+          return canvasElement
+        })(),
+        setStatus: function (message) {
+          statusElement.textContent = message || ''
+          if (!message) spinnerElement.style.display = 'none'
+        },
+        totalDependencies: 0,
+        monitorRunDependencies: function (remaining) {
+          this.totalDependencies = Math.max(this.totalDependencies, remaining)
+          var completed = this.totalDependencies - remaining
+          progressElement.hidden = remaining === 0
+          progressElement.max = this.totalDependencies || 1
+          progressElement.value = completed
+          if (remaining === 0) this.setStatus('Initializing renderer…')
+          else this.setStatus('Loading renderer…')
+        },
+      }
+
+      function initGLContext() {
+        Module.ccall('InitContextWebAssembly', 'void', ['number', 'number'], [window.innerWidth, window.innerHeight])
+        window.initBodyMorphShaderBridge?.()
+        window.wasmReady = true
+        window.dispatchEvent(new Event('poser-ready'))
+        Module.setStatus('')
+      }
+      Module.onRuntimeInitialized = initGLContext
+      window.addEventListener('resize', function () {
+        canvasElement.width = window.innerWidth
+        canvasElement.height = window.innerHeight
+      })
+    </script>
+    <script src="/renderer/initWasmFunctions.js"></script>
+    <script src="/renderer/index.js" onload="window.initWasmFunctions?.()"></script>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
