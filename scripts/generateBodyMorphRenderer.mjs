@@ -77,6 +77,13 @@ function patchShader(bytes, filename) {
     vec4 gap = contactGap(rig, inPosition, ${rotation}, ${dual});
     morphPosition += morphOffset(inPosition, rig, gap.w);${normalCode}
   }
+  if (dot(jointTurn.xyz, jointTurn.xyz) > 0.0) {
+    vec4 inverseBone = vec4(${rotation}.x, -${rotation}.yzw);
+    vec3 offset = rotatePoint(morphPosition - inPosition, ${rotation});
+    morphPosition = inPosition + rotatePoint(rotatePoint(offset, jointTurn.wxyz), inverseBone);${hasNormal ? `
+    vec3 posedNormal = rotatePoint(morphNormal, ${rotation});
+    morphNormal = rotatePoint(rotatePoint(posedNormal, jointTurn.wxyz), inverseBone);` : ''}
+  }
   // The CPU solved in posed space. Undo the blended rotation before
   // the bundled shader skins this position, in every pass.
   morphPosition += rotatePoint(poseCorrection, vec4(${rotation}.x, -${rotation}.yzw));

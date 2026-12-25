@@ -251,6 +251,7 @@ function initWasmFunctions() {
           return originalDraw(...args);
         } finally {
           if (contacts) {
+            gl.disableVertexAttribArray(5);
             gl.disableVertexAttribArray(6);
             if (body.enabled) gl.disableVertexAttribArray(7);
           }
@@ -347,23 +348,47 @@ function crossesFace(p, i, j, a, b, c) {
   return t > 1e-5 && t < 0.99999;
 }
 
-function markPoseCrossings(mesh, p, retry = false) {
+function markPoseCrossings(mesh, p, retry = false, trial = null, hinges = null) {
   const { indices, weld, editable, bounds, hits, cells } = mesh;
-  for (const bucket of cells.values()) bucket.length = 0;
+  // A joint search shares the stationary triangles across all angles.
+  const reuse = trial?.fixed !== undefined;
+  if (!reuse) {
+    for (const bucket of cells.values()) bucket.length = 0;
+  } else {
+    for (const bucket of trial.touched) bucket.length = bucket.base;
+  }
   hits.fill(0);
   // Insert fixed faces first. On subsequent passes only faces in the
   // affected neighborhood can have changed their intersections.
   const { order, affected } = mesh;
-  const moving = retry ? affected : editable;
-  let count = 0, fixed = 0, end = order.length;
-  for (let k = 0; k < indices.length; k += 3) {
-    if (moving[weld[indices[k]]] || moving[weld[indices[k + 1]]] || moving[weld[indices[k + 2]]]) {
-      order[--end] = k;
-    } else order[fixed++] = k;
+  const moving = trial?.weights ?? (retry ? affected : editable);
+  let count = 0, fixed = trial?.fixed ?? 0, end = order.length;
+  if (!reuse) {
+    for (let k = 0; k < indices.length; k += 3) {
+      if (moving[weld[indices[k]]] || moving[weld[indices[k + 1]]] || moving[weld[indices[k + 2]]]) {
+        order[--end] = k;
+      } else order[fixed++] = k;
+    }
   }
-  for (let n = 0; n < order.length; n++) {
+  if (trial && !reuse) {
+    trial.fixed = fixed;
+    trial.touched = [];
+    trial.id = Symbol();
+    // Test the joint before the rigid segment. No need to
+    // compare two triangles which undergo the same rigid transform.
+    for (let n = fixed; n < order.length; n++) {
+      const k = order[n];
+      if (moving[weld[indices[k]]] * moving[weld[indices[k + 1]]] * moving[weld[indices[k + 2]]] !== 1) {
+        order[n] = order[end];
+        order[end++] = k;
+      }
+    }
+    trial.rigidStart = end;
+  }
+  for (let n = reuse ? fixed : 0; n < order.length; n++) {
     const k = order[n];
     const a = weld[indices[k]] * 3, b = weld[indices[k + 1]] * 3, c = weld[indices[k + 2]] * 3;
+    const rigid = trial && n >= trial.rigidStart;
     for (let d = 0; d < 3; d++) {
       bounds[2 * k + d] = Math.min(p[a + d], p[b + d], p[c + d]);
       bounds[2 * k + d + 3] = Math.max(p[a + d], p[b + d], p[c + d]);
@@ -379,6 +404,11 @@ function markPoseCrossings(mesh, p, retry = false) {
             bucket.push(k);
             continue;
           }
+          if (trial && !rigid && bucket.stamp !== trial.id) {
+            bucket.stamp = trial.id;
+            bucket.base = bucket.length;
+            trial.touched.push(bucket);
+          }
           for (const j of bucket) {
             const m = 2 * j;
             if (bounds[l] >= bounds[m + 3] || bounds[l + 3] <= bounds[m]
@@ -392,10 +422,18 @@ function markPoseCrossings(mesh, p, retry = false) {
             if (crossesFace(p, a, b, u, v, w) || crossesFace(p, b, c, u, v, w) || crossesFace(p, c, a, u, v, w)
               || crossesFace(p, u, v, a, b, c) || crossesFace(p, v, w, a, b, c) || crossesFace(p, w, u, a, b, c)) {
               hits[a / 3] = hits[b / 3] = hits[c / 3] = hits[u / 3] = hits[v / 3] = hits[w / 3] = 1;
+              if (hinges) {
+                for (const hinge of hinges) {
+                  const f = hinge.weights, weight = f[a / 3];
+                  if (weight !== f[b / 3] || weight !== f[c / 3] || weight !== f[u / 3]
+                      || weight !== f[v / 3] || weight !== f[w / 3]) hinge.active = true;
+                }
+              }
               count++;
+              if (trial && count >= trial.limit) return count;
             }
           }
-          bucket.push(k);
+          if (!rigid) bucket.push(k);
         }
       }
     }
@@ -435,10 +473,182 @@ function buildPoseSurface(rest, indices, profile) {
     work: new Float32Array(count * 3), normals: new Float32Array(count * 3) };
 }
 
+// Sum native bone weights down each chain. Skinning weights blend
+// rotation only across the joint. The hand or foot follows rigidly.
+function buildPoseHinges(mesh, profile) {
+  const rigs = [
+    [13, 44, 82, 77], [11, 37, 66, 85], [11, 37, 68, 87],
+    [13, 39, 68, 74], [9, 35, 60, 65], [13, 44, 82, 77],
+  ];
+  if (!rigs[profile]) return [];
+  const { bytes, rest, weld } = mesh;
+  const hinges = [];
+  for (const joint of ["elbow", "shoulder", "knee", "hip"]) {
+    const arm = joint === "elbow" || joint === "shoulder";
+    for (let side = 0; side < 2; side++) {
+      const root = rigs[profile][(arm ? 0 : 2) + side];
+      const first = root + Number(joint === "elbow" || joint === "knee");
+      const weights = new Float32Array(weld.length);
+      const members = [];
+      for (let i = 0; i < weld.length; i++) {
+        const v = 13 * i;
+        const x = rest[v] * (side ? -1 : 1);
+        const y = rest[v + 1];
+        if (arm ? y < 10 || x < 0.4 : y > 11 || x < -0.5) continue;
+        let weight = 0;
+        for (let j = 0; j < 4; j++) {
+          const bone = bytes[4 * v + 12 + j];
+          if (bone >= first && bone < root + (arm ? 25 : profile === 0 || profile === 5 ? 3 : 4)) weight += rest[v + 4 + j];
+        }
+        if (arm && x > 5) weight = 1;
+        if (weight < 0.001) continue;
+        weights[i] = weight > 0.999 ? 1 : weight;
+        members.push(i);
+      }
+      const step = { elbow: 0.07, shoulder: 0.04, knee: 0.045, hip: 0.025 }[joint];
+      hinges.push({ weights, members, step, joint });
+    }
+  }
+  return hinges;
+}
+
+// Smooth only the angle field, never the positions. Short edges on
+// the inside of a bend need nearly identical rotation on both ends.
+function jointWeights(mesh, hinge) {
+  const { surface, neighbors, weld } = mesh;
+  const weights = hinge.weights.slice();
+  const edges = [];
+  for (const i of hinge.members) {
+    for (const j of neighbors[i]) {
+      if ((j < i && weights[j]) || (weights[i] === 1 && weights[j] === 1)) continue;
+      const a = i * 3, b = j * 3;
+      const length = Math.hypot(surface[a] - surface[b], surface[a + 1] - surface[b + 1], surface[a + 2] - surface[b + 2]);
+      edges.push({ i, j, length });
+    }
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    for (const { i, j, length } of edges) {
+      const diff = weights[j] - weights[i];
+      const excess = Math.abs(diff) - (length + 0.001) * 0.5;
+      if (excess <= 0) continue;
+      const shift = Math.sign(diff) * excess * 0.5;
+      if (hinge.weights[i] < 1) weights[i] += shift;
+      if (hinge.weights[j] > 0 && hinge.weights[j] < 1) weights[j] -= shift;
+    }
+  }
+  for (const i of hinge.members) weights[i] = weights[weld[i]];
+  return { weights, edges };
+}
+
+function preservesJoint(edges, work) {
+  for (const { i, j, length } of edges) {
+    const a = i * 3, b = j * 3;
+    const newLength = Math.hypot(work[a] - work[b], work[a + 1] - work[b + 1], work[a + 2] - work[b + 2]);
+    if (Math.abs(newLength - length) > 0.12 * length + 0.003) return false;
+  }
+  return true;
+}
+
+// Rotate the whole segment around its skinning pivot. Only the original
+// joint blend has fractional angles. Never scale the limb or fingers.
+function clearJointFold(mesh, hinge) {
+  const { surface, work, hits, normals } = mesh;
+  const { members } = hinge;
+  const { weights, edges } = jointWeights(mesh, hinge);
+  const trial = { weights, limit: Infinity };
+  let best = markPoseCrossings(mesh, surface, false, trial);
+  const initial = best;
+  const originalHits = hits.slice();
+  if (!best) return;
+  let px = 0, py = 0, pz = 0, mass = 0;
+  let cx = 0, cy = 0, cz = 0, contacts = 0;
+  let nx = 0, ny = 0, nz = 0;
+  for (let i = 0; i < hits.length; i++) {
+    const k = 3 * i, w = weights[i], blend = w * (1 - w);
+    px += blend * surface[k];
+    py += blend * surface[k + 1];
+    pz += blend * surface[k + 2];
+    mass += blend;
+    if (!hits[i]) continue;
+    cx += w * surface[k];
+    cy += w * surface[k + 1];
+    cz += w * surface[k + 2];
+    contacts += w;
+    nx += (1 - w) * normals[k];
+    ny += (1 - w) * normals[k + 1];
+    nz += (1 - w) * normals[k + 2];
+  }
+  if (!mass || !contacts) return;
+  px /= mass;
+  py /= mass;
+  pz /= mass;
+  const x = cx / contacts - px, y = cy / contacts - py, z = cz / contacts - pz;
+  const length = Math.hypot(x, y, z);
+  if (length < 0.001) return;
+  let ax = y * nz - z * ny, ay = z * nx - x * nz, az = x * ny - y * nx;
+  const norm = Math.hypot(ax, ay, az);
+  if (norm < 0.001) return;
+  ax /= norm;
+  ay /= norm;
+  az /= norm;
+  const bx = (y * az - z * ay) / length;
+  const by = (z * ax - x * az) / length;
+  const bz = (x * ay - y * ax) / length;
+  work.set(surface);
+  let accepted;
+  search: for (const angle of [hinge.step, 2 * hinge.step, 3 * hinge.step]) {
+    for (const [u, v, w] of [[ax, ay, az], [bx, by, bz], [-bx, -by, -bz], [-ax, -ay, -az]]) {
+      for (const i of members) {
+        const k = 3 * i, t = angle * weights[i];
+        const a = surface[k] - px, b = surface[k + 1] - py, c = surface[k + 2] - pz;
+        const sin = Math.sin(t), cos = Math.cos(t);
+        const dot = (1 - cos) * (a * u + b * v + c * w);
+        work[k] = px + a * cos + (v * c - w * b) * sin + dot * u;
+        work[k + 1] = py + b * cos + (w * a - u * c) * sin + dot * v;
+        work[k + 2] = pz + c * cos + (u * b - v * a) * sin + dot * w;
+      }
+      if (!preservesJoint(edges, work)) continue;
+      trial.limit = best;
+      const count = markPoseCrossings(mesh, work, false, trial);
+      // A partial improvement must stay within the original contact
+      // neighborhood. Never trade a collision for one elsewhere.
+      if (count < best && count <= initial * 0.55) {
+        if (count && hits.some((hit, i) => hit && !originalHits[i]
+          && !mesh.neighbors[i].some(j => originalHits[j]))) continue;
+        best = count;
+        for (const i of members) {
+          const k = 3 * i;
+          for (let a = k; a < k + 3; a++) mesh.correction[a] = work[a] - mesh.posed[a];
+        }
+        accepted = [angle, u, v, w];
+        if (!count) break search;
+      }
+    }
+  }
+  if (accepted) recordTurn(mesh.turns, members, weights, ...accepted);
+}
+
+// Compose the accepted rotations in posed space. The shader uses
+// the same rotation for the surface normal and any slider displacement.
+function recordTurn(turns, members, weights, angle, u, v, w) {
+  for (const i of members) {
+    const k = i * 4, half = angle * weights[i] / 2;
+    const s = Math.sin(half), c = Math.cos(half);
+    const x = turns[k], y = turns[k + 1], z = turns[k + 2], r = turns[k + 3];
+    turns[k] = c * x + s * (r * u + v * z - w * y);
+    turns[k + 1] = c * y + s * (r * v + w * x - u * z);
+    turns[k + 2] = c * z + s * (r * w + u * y - v * x);
+    turns[k + 3] = c * r - s * (u * x + v * y + w * z);
+  }
+}
+
 function resolvePose(mesh) {
   const { posed, surface, correction, work, normals, neighbors, weld, editable, hits } = mesh;
   surface.set(posed);
   correction.fill(0);
+  mesh.turns ??= new Float32Array(weld.length * 4);
+  mesh.turns.fill(0);
+  for (let k = 3; k < mesh.turns.length; k += 4) mesh.turns[k] = 1;
   // Relax a narrow strip around each crossing. Keep the least intersecting
   // result and stop before a deep overlap can collapse a joint.
   mesh.affected.fill(0);
@@ -484,6 +694,22 @@ function resolvePose(mesh) {
       correction[i * 3 + a] = correction[k];
     }
   }
+  mesh.hinges ??= buildPoseHinges(mesh, mesh.profile);
+  if (!mesh.hinges.length) return;
+  // Detect fixed hand/head contacts as well as folds left after the
+  // skin pass. Skip joints that cannot change any intersecting pair.
+  for (let k = 0; k < surface.length; k++) surface[k] = posed[k] + correction[k];
+  mesh.affected.fill(0);
+  for (const hinge of mesh.hinges) {
+    hinge.active = false;
+    for (const i of hinge.members) mesh.affected[i] = 1;
+  }
+  markPoseCrossings(mesh, surface, true, null, mesh.hinges);
+  for (const hinge of mesh.hinges) {
+    if (!hinge.active) continue;
+    for (let k = 0; k < surface.length; k++) surface[k] = posed[k] + correction[k];
+    clearJointFold(mesh, hinge);
+  }
 }
 
 function readMorphMesh(gl, profile) {
@@ -502,7 +728,7 @@ function readMorphMesh(gl, profile) {
     bindHeads[h] = i;
   }
   return {
-    bytes, rest, indices, bindHeads, bindNext, ...buildPoseSurface(rest, indices, profile),
+    profile, bytes, rest, indices, bindHeads, bindNext, ...buildPoseSurface(rest, indices, profile),
     seeds: new Float32Array(count), patch: new Float32Array(count),
     heads: new Int32Array(65536), next: new Int32Array(count),
     posed: new Float32Array(count * 3), contacts: new Float32Array(count * 4),
@@ -649,7 +875,7 @@ function createMorphContacts(gl) {
     if (!pose) {
       pose = mesh.poses.find(entry => entry.frame !== now && entry.frame !== mesh.previousFrame);
       if (!pose) {
-        pose = { buffer: gl.createBuffer() };
+        pose = { buffer: gl.createBuffer(), turns: gl.createBuffer() };
         mesh.poses.push(pose);
       }
       if (mesh.contactPose === pose) mesh.contactPose = null;
@@ -657,11 +883,17 @@ function createMorphContacts(gl) {
       resolvePose(mesh);
       gl.bindBuffer(gl.ARRAY_BUFFER, pose.buffer);
       gl.bufferData(gl.ARRAY_BUFFER, mesh.correction, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pose.turns);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.turns, gl.DYNAMIC_DRAW);
+      pose.correction = mesh.correction.slice();
       pose.rotations = rotations.slice();
       pose.duals = duals.slice();
       pose.scale = scale;
     }
     pose.frame = now;
+    gl.bindBuffer(gl.ARRAY_BUFFER, pose.turns);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(5);
     // Slot 6 corrects the base pose on all characters. Only the morph
     // target needs the contact falloff in slot 7.
     gl.bindBuffer(gl.ARRAY_BUFFER, pose.buffer);
@@ -672,6 +904,13 @@ function createMorphContacts(gl) {
       if (mesh.contactPose !== pose) {
         skinMorphVertices(mesh, rotations, duals, scale);
         updateMorphContacts(mesh);
+        const original = mesh.contacts.slice();
+        for (let i = 0; i < mesh.posed.length; i++) mesh.posed[i] += pose.correction[i];
+        updateMorphContacts(mesh);
+        // Keep the tighter clearance on either side of the adjustment.
+        for (let k = 0; k < original.length; k += 4) {
+          if (original[k] > mesh.contacts[k]) mesh.contacts.set(original.subarray(k, k + 4), k);
+        }
         gl.bufferData(gl.ARRAY_BUFFER, mesh.contacts, gl.DYNAMIC_DRAW);
         mesh.contactPose = pose;
       }

@@ -3,6 +3,7 @@ uniform vec4 bodyPartMorphs1;
 uniform vec4 bodyPartMorphs2;
 uniform float bodyMorphEnabled;
 uniform float bodyMorphProfile;
+layout(location = 5) in vec4 jointTurn;
 layout(location = 6) in vec3 poseCorrection;
 layout(location = 7) in vec4 morphContact;
 

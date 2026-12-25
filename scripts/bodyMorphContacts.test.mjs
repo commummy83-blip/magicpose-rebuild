@@ -86,3 +86,40 @@ test('protects the face on shorter rigs while keeping the shoulder editable', ()
   const { editable } = bridge.buildPoseSurface(rest, new Uint32Array(), 2)
   assert.deepEqual(Array.from(editable), [0, 1])
 })
+
+test('clears a folded limb by rotating around its joint without shortening any rigid edge', () => {
+  const posed = Float32Array.of(
+    2, 0, -1, 4, 0, -1, 3, 0, 1,
+    3, -0.05, 0, 3, 0.1, -0.15, 3, 0.1, 0.15,
+    0, 0, 0,
+  )
+  const rest = new Float32Array(7 * 13)
+  for (let i = 0; i < 7; i++) rest.set([i, 7, 0], 13 * i)
+  const indices = Uint32Array.of(0, 1, 2, 3, 4, 5)
+  const mesh = { ...bridge.buildPoseSurface(rest, indices), indices, posed, turns: new Float32Array(28) }
+  mesh.surface.set(posed)
+  for (let i = 0; i < 7; i++) {
+    mesh.turns[i * 4 + 3] = 1
+    mesh.normals[i * 3 + 1] = 1
+  }
+  const weights = Float32Array.of(0, 0, 0, 1, 1, 1, 0.5)
+  assert.equal(bridge.markPoseCrossings(mesh, posed), 1)
+  bridge.clearJointFold(mesh, { weights, members: [3, 4, 5, 6], step: 0.07 })
+  const corrected = posed.map((x, i) => x + mesh.correction[i])
+  assert.equal(bridge.markPoseCrossings(mesh, corrected), 0)
+  assert.deepEqual(corrected.slice(0, 9), posed.slice(0, 9))
+  for (let a = 9; a < 18; a += 3) {
+    for (let b = a + 3; b <= 18; b += 3) {
+      const length = p => Math.hypot(p[a] - p[b], p[a + 1] - p[b + 1], p[a + 2] - p[b + 2])
+      assert.ok(Math.abs(length(posed) - length(corrected)) < 1e-6)
+    }
+  }
+  assert.notEqual(mesh.turns[14], 0)
+  assert.deepEqual(mesh.turns.slice(12, 16), mesh.turns.slice(20, 24))
+})
+
+test('rejects a candidate that stretches the joint', () => {
+  const edges = [{ i: 0, j: 1, length: 1 }]
+  assert.equal(bridge.preservesJoint(edges, [0, 0, 0, 1.5, 0, 0]), false)
+  assert.equal(bridge.preservesJoint(edges, [0, 0, 0, 0.5, 0, 0]), false)
+})
