@@ -60,7 +60,17 @@ export const renderer = {
   call(name, ...args) {
     const api = getApi()
     if (!api || typeof api[name] !== 'function') return false
+    const placement = name === 'AddModel' ? window.freeCharacterX?.() : 0
+    // A transform or preset changes the root signature used by the lock.
+    const followTarget = ['ApplyBodyPose', 'SetObjectPos', 'SetScale'].includes(name)
+      && window.isSelectedMorphTarget?.() && api.GetSelectedPart() === 5
     api[name](...args)
+    if (placement) {
+      const [x, y, z] = this.vector('GetObjectPos')
+      api.SetObjectPos(x + placement, y, z)
+      api.FrameSelected()
+    }
+    if (followTarget) window.lockBodyMorphToSelected()
     return true
   },
   get(name, fallback = 0) {

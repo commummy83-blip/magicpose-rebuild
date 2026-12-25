@@ -252,7 +252,6 @@ function App() {
     next[axis] = value
     setTransform((old) => ({ ...old, position: next }))
     renderer.call('SetObjectPos', ...next)
-    if (selection === selectedPart.Character && activeBodyMorphModelId) lockMorphTarget()
   }
 
   function changeModelScale(value) {
