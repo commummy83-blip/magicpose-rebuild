@@ -549,6 +549,27 @@ function preservesJoint(edges, work) {
   return true;
 }
 
+// Contacts can slide across several small triangles during a turn.
+function nearContact(mesh, originalHits, i) {
+  if (originalHits[i]) return true;
+  const { rest, bindHeads, bindNext } = mesh;
+  if (!bindHeads) return false;
+  const x = rest[13 * i], y = rest[13 * i + 1], z = rest[13 * i + 2];
+  const a = Math.floor(x / morphCellWidth), b = Math.floor(y / morphCellWidth), c = Math.floor(z / morphCellWidth);
+  for (let u = a - 1; u <= a + 1; u++) {
+    for (let v = b - 1; v <= b + 1; v++) {
+      for (let w = c - 1; w <= c + 1; w++) {
+        for (let j = bindHeads[morphCell(u, v, w)]; j >= 0; j = bindNext[j]) {
+          if (!originalHits[j]) continue;
+          const p = 13 * j;
+          if ((rest[p] - x) ** 2 + (rest[p + 1] - y) ** 2 + (rest[p + 2] - z) ** 2 < morphCellWidth ** 2) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Rotate the whole segment around its skinning pivot. Only the original
 // joint blend has fractional angles. Never scale the limb or fingers.
 function clearJointFold(mesh, hinge) {
@@ -596,12 +617,21 @@ function clearJointFold(mesh, hinge) {
   const bz = (x * ay - y * ax) / length;
   work.set(surface);
   let accepted;
-  search: for (const angle of [hinge.step, 2 * hinge.step, 3 * hinge.step]) {
-    for (const [u, v, w] of [[ax, ay, az], [bx, by, bz], [-bx, -by, -bz], [-ax, -ay, -az]]) {
+  // Search a cone around the contact lever, trying the smallest
+  // turn first. Diagonals let a limb clear two obstacles at once.
+  const diagonal = Math.SQRT1_2;
+  const directions = [[1, 0], [0, 1], [0, -1], [-1, 0],
+    [diagonal, diagonal], [diagonal, -diagonal], [-diagonal, diagonal], [-diagonal, -diagonal]];
+  search: for (let step = 1; step <= 4; step++) {
+    const angle = hinge.step * step;
+    const fullSin = Math.sin(angle), fullCos = Math.cos(angle);
+    for (const [ca, cb] of directions) {
+      const u = ax * ca + bx * cb, v = ay * ca + by * cb, w = az * ca + bz * cb;
       for (const i of members) {
         const k = 3 * i, t = angle * weights[i];
         const a = surface[k] - px, b = surface[k + 1] - py, c = surface[k + 2] - pz;
-        const sin = Math.sin(t), cos = Math.cos(t);
+        const sin = weights[i] === 1 ? fullSin : Math.sin(t);
+        const cos = weights[i] === 1 ? fullCos : Math.cos(t);
         const dot = (1 - cos) * (a * u + b * v + c * w);
         work[k] = px + a * cos + (v * c - w * b) * sin + dot * u;
         work[k + 1] = py + b * cos + (w * a - u * c) * sin + dot * v;
@@ -610,11 +640,11 @@ function clearJointFold(mesh, hinge) {
       if (!preservesJoint(edges, work)) continue;
       trial.limit = best;
       const count = markPoseCrossings(mesh, work, false, trial);
-      // A partial improvement must stay within the original contact
-      // neighborhood. Never trade a collision for one elsewhere.
-      if (count < best && count <= initial * 0.55) {
-        if (count && hits.some((hit, i) => hit && !originalHits[i]
-          && !mesh.neighbors[i].some(j => originalHits[j]))) continue;
+      // Keep progress that another joint can build on, provided
+      // the remaining contacts stay on the same surface patches.
+      if (count < best && count <= initial * 0.92) {
+        if (count && hits.some((hit, i) => hit && !nearContact(mesh, originalHits, i))) continue;
+
         best = count;
         for (const i of members) {
           const k = 3 * i;

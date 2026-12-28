@@ -118,6 +118,42 @@ test('clears a folded limb by rotating around its joint without shortening any r
   assert.deepEqual(mesh.turns.slice(12, 16), mesh.turns.slice(20, 24))
 })
 
+test('clears two perpendicular obstacles with one diagonal rigid turn', () => {
+  const posed = Float32Array.of(
+    1, 0, -3, 5, 0, -3, 3, 0, 3,
+    1, -3, 0, 5, -3, 0, 3, 3, 0,
+    3, -0.06, -0.06, 3, 0.07, -0.01, 3, -0.01, 0.07,
+    0, 0, 0,
+  )
+  const rest = new Float32Array(10 * 13)
+  for (let i = 0; i < 10; i++) rest.set([i, 7, 0], 13 * i)
+  const indices = Uint32Array.of(0, 1, 2, 3, 4, 5, 6, 7, 8)
+  const mesh = { ...bridge.buildPoseSurface(rest, indices), indices, posed, turns: new Float32Array(40) }
+  mesh.surface.set(posed)
+  for (let i = 0; i < 10; i++) {
+    mesh.turns[i * 4 + 3] = 1
+    mesh.normals[i * 3 + 1] = 1
+  }
+  const weights = Float32Array.of(0, 0, 0, 0, 0, 0, 1, 1, 1, 0.5)
+  const crossings = points => bridge.markPoseCrossings(mesh, points, false, { weights, limit: Infinity })
+  assert.equal(crossings(posed), 2)
+  bridge.clearJointFold(mesh, { weights, members: [6, 7, 8, 9], step: 0.07 })
+  const corrected = posed.map((x, i) => x + mesh.correction[i])
+  assert.equal(crossings(corrected), 0)
+  assert.deepEqual(corrected.slice(0, 18), posed.slice(0, 18))
+  for (let k = 18; k < 27; k += 3) {
+    const radius = p => Math.hypot(p[k], p[k + 1], p[k + 2])
+    assert.ok(Math.abs(radius(posed) - radius(corrected)) < 1e-6)
+  }
+})
+
+test('permits sliding within the original patch but rejects a distant contact', () => {
+  const mesh = fixture()
+  const original = Float32Array.of(0, 1, 0, 0, 0, 0)
+  assert.equal(bridge.nearContact(mesh, original, 2), true)
+  assert.equal(bridge.nearContact(mesh, original, 4), false)
+})
+
 test('rejects a candidate that stretches the joint', () => {
   const edges = [{ i: 0, j: 1, length: 1 }]
   assert.equal(bridge.preservesJoint(edges, [0, 0, 0, 1.5, 0, 0]), false)
